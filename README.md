@@ -1,2 +1,6 @@
 # Campus-Network-Autologin
 用于兰州大学校园网联网后自动登录认证的Python自动化脚本
+需要电脑安装了Python 3.x
+下载后只需要在login_lzu.py中修改13-15行为你的信息就然后运行install.bat安装完成了
+电脑每次开机或者从睡眠唤醒如果检测到当前无线局域网为LZU或者iLZU就会自动认证
+卸载时运行uninstall.bat即可
