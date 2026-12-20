@@ -1,89 +1,82 @@
-﻿<#
-.SYNOPSIS
-兰州大学校园网自动登录 — 一次性检测 + 触发认证
+﻿# 登录后运行一次。只有尚未连上 Wi-Fi 时才短暂等待。
+param([switch]$Install)
 
-.DESCRIPTION
-检测当前 WiFi 是否为 LZU / iLZU，是则调用 login_lzu.py 完成认证。
-成功后即退出，不循环轮询。由 Windows 计划任务在开机和 WiFi 连接事件时触发。
+$ErrorActionPreference = 'Stop'
+$PythonScript = Join-Path $PSScriptRoot 'login_lzu.py'
 
-用法:
-  PowerShell .\LZU_AutoLogin.ps1          # 单次运行，登录成功即退出
-#>
+function Resolve-LoginPython {
+    # 优先使用已安装的解释器，跳过 Windows 商店占位程序。
+    $preferred = Join-Path $env:LOCALAPPDATA 'Python\pythoncore-3.14-64\python.exe'
+    if (Test-Path -LiteralPath $preferred -PathType Leaf) { return $preferred }
 
-$ScriptDir = Split-Path -Parent $MyInvocation.MyCommand.Path
-$LogFile = Join-Path $ScriptDir "login_lzu.log"
-$PythonScript = Join-Path $ScriptDir "login_lzu.py"
-
-function Write-Log {
-    param([string]$Message)
-    $time = Get-Date -Format "yyyy-MM-dd HH:mm:ss"
-    "$time $Message" | Out-File -FilePath $LogFile -Append -Encoding utf8
-    Write-Host "$time $Message"
-}
-
-function Get-CurrentSSID {
-    try {
-        $wlans = netsh wlan show interfaces
-        foreach ($line in $wlans) {
-            if ($line -match "^\s*SSID\s*:\s*(.+)") {
-                return $matches[1].Trim()
-            }
+    $launcher = Get-Command py.exe -CommandType Application -ErrorAction SilentlyContinue
+    if ($launcher) {
+        $exe = & $launcher.Source -3 -c 'import sys; print(sys.executable)'
+        if ($LASTEXITCODE -eq 0 -and $exe -and (Test-Path -LiteralPath $exe -PathType Leaf)) {
+            return $exe
         }
-    } catch {
-        return $null
     }
-    return $null
+    foreach ($app in Get-Command python.exe -All -CommandType Application -ErrorAction SilentlyContinue) {
+        if ($app.Source -notlike '*\Microsoft\WindowsApps\*') { return $app.Source }
+    }
+    throw 'No usable Python 3 installation found.'
 }
 
-function Invoke-Login {
-    Write-Log "starting login..."
-    try {
-        $proc = Start-Process -FilePath "python" -ArgumentList "`"$PythonScript`" --force" `
-            -NoNewWindow -Wait -PassThru -RedirectStandardOutput "$env:TEMP\lzu_out.txt" -RedirectStandardError "$env:TEMP\lzu_err.txt"
-        $output = Get-Content "$env:TEMP\lzu_out.txt" -Raw
-        $errors = Get-Content "$env:TEMP\lzu_err.txt" -Raw
-        if ($output) { Write-Log $output.Trim() }
-        if ($errors) { Write-Log "stderr: $($errors.Trim())" }
-        if ($proc.ExitCode -eq 0) {
-            Write-Log "login OK"
-            return $true
-        } else {
-            Write-Log "login failed (exit $($proc.ExitCode))"
-            return $false
-        }
-    } catch {
-        Write-Log "failed to run login script: $_"
-        return $false
+function Install-LoginTask {
+    Write-Host "Python: $python"
+    & $python $PythonScript --check-config
+    if ($LASTEXITCODE -ne 0) {
+        throw '请将 config.example.json 复制为 config.json，填写账号、密码和登录域后重试。'
     }
+
+    & $python -c 'import playwright.sync_api'
+    if ($LASTEXITCODE -ne 0) {
+        & $python -m pip install playwright
+        if ($LASTEXITCODE -ne 0) { throw 'Installing Python dependencies failed.' }
+    }
+    $testBrowser = 'from playwright.sync_api import sync_playwright; p=sync_playwright().start(); b=p.chromium.launch(headless=True); b.close(); p.stop()'
+    & $python -c $testBrowser
+    if ($LASTEXITCODE -ne 0) {
+        & $python -m playwright install chromium
+        if ($LASTEXITCODE -ne 0) { throw 'Installing Chromium failed.' }
+        & $python -c $testBrowser
+        if ($LASTEXITCODE -ne 0) { throw 'Chromium launch failed.' }
+    }
+
+    $user = [Security.Principal.WindowsIdentity]::GetCurrent().Name
+    $arguments = '"{0}" --silent' -f $PythonScript
+    # 已配置正确的任务无需重复注册。
+    $old = Get-ScheduledTask -TaskPath '\' -TaskName 'LZU_AutoLogin' -ErrorAction SilentlyContinue
+    if ($old -and $old.Settings.Enabled -and $old.Actions.Count -eq 1 -and
+        $old.Actions[0].Execute -eq $pythonw -and
+        $old.Actions[0].Arguments -eq $arguments -and
+        $old.Principal.UserId -in $user, $env:USERNAME -and
+        $old.Triggers.Count -eq 1 -and $old.Triggers[0].Enabled -and
+        $old.Triggers[0].CimClass.CimClassName -eq 'MSFT_TaskLogonTrigger' -and
+        $old.Triggers[0].UserId -in $null, '', $user, $env:USERNAME -and
+        $old.Triggers[0].Delay -eq 'PT15S' -and $old.Settings.StartWhenAvailable -and
+        -not $old.Settings.DisallowStartIfOnBatteries -and -not $old.Settings.StopIfGoingOnBatteries) {
+        Write-Host '环境检查通过，现有登录任务已启用，无需重复安装。'
+        return
+    }
+    $trigger = New-ScheduledTaskTrigger -AtLogOn -User $user
+    $trigger.Delay = 'PT15S'
+    $action = New-ScheduledTaskAction -Execute $pythonw -Argument $arguments
+    $settings = New-ScheduledTaskSettingsSet -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries -StartWhenAvailable -MultipleInstances IgnoreNew -ExecutionTimeLimit (New-TimeSpan -Minutes 5)
+    $principal = New-ScheduledTaskPrincipal -UserId $user -LogonType Interactive -RunLevel Limited
+    Register-ScheduledTask -TaskName 'LZU_AutoLogin' -Action $action -Trigger $trigger -Settings $settings -Principal $principal -Force | Out-Null
+    Write-Host '已安装。当前用户登录 Windows 15 秒后运行一次，使用电池时也可启动。'
 }
 
-# ── 主逻辑：一次检测，运行完毕即退出 ──
-
-Write-Log "=== LZU AutoLogin ==="
-
-$ssid = Get-CurrentSSID
-Write-Log "SSID: '$ssid'"
-
-if ($ssid -ne "LZU" -and $ssid -ne "iLZU") {
-    Write-Log "not campus network, exit"
+if (-not (Test-Path -LiteralPath $PythonScript -PathType Leaf)) { throw 'Missing login_lzu.py' }
+$python = Resolve-LoginPython
+$pythonw = Join-Path (Split-Path -Parent $python) 'pythonw.exe'
+if (-not (Test-Path -LiteralPath $pythonw -PathType Leaf)) { throw 'Missing pythonw.exe' }
+if ($Install) {
+    Install-LoginTask
     exit 0
 }
 
-# 检测是否能联网
-try {
-    $req = [System.Net.WebRequest]::Create("http://www.baidu.com")
-    $req.Timeout = 5000
-    $req.AllowAutoRedirect = $false
-    $resp = $req.GetResponse()
-    $redirected = $resp.ResponseUri.Host -match "10\.10\.0\.166"
-    $resp.Close()
-    if (-not $redirected -and $resp.StatusCode -eq 200) {
-        Write-Log "already online, exit"
-        exit 0
-    }
-    Write-Log "redirected to auth portal, logging in..."
-} catch {
-    Write-Log "network unreachable, attempting login..."
-}
-Invoke-Login
-exit 0
+# 兼容手动运行此脚本的用法。计划任务本身直接启动 pythonw.exe。
+$proc = Start-Process -FilePath $pythonw -ArgumentList ('"{0}" --silent' -f $PythonScript) -Wait -PassThru -WindowStyle Hidden
+exit $proc.ExitCode

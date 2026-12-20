@@ -1,6 +1,25 @@
 # Campus-Network-Autologin
-用于兰州大学校园网联网后自动登录认证的Python自动化脚本
-需要电脑安装了Python 3.x
-下载后只需要在login_lzu.py中修改13-15行为你的信息就然后运行install.bat安装完成了
-电脑每次开机或者从睡眠唤醒如果检测到当前无线局域网为LZU或者iLZU就会自动认证
-卸载时运行uninstall.bat即可
+
+Windows 登录后自动认证兰州大学校园网。仅在连接到 `LZU` 或 `iLZU` 时尝试认证，已联网就退出，不常驻后台。
+
+## 安装
+
+1. 安装 Windows 版 Python 3（含 pip 和 `pythonw.exe`），将项目解压到固定目录。
+2. 复制 `config.example.json` 为同目录的 `config.json`。填写 `username` 和 `password`。选择 `@eLearning` 时将 `domain` 设为 `"@study"`，选择 `@lzu.edu.cn` 时保留 `""`。
+3. 首次安装请先联网，双击 `install.bat`。脚本会检查并按需安装 Playwright 和 Chromium，然后注册当前用户的计划任务。
+
+`config.json` 含明文密码，仅保存在本机。旧版用户请先把账号信息迁移到这个文件，再运行新版安装脚本。
+
+## 使用
+
+请让 Windows 自动连接校园 Wi-Fi。登录 Windows 约 15 秒后，脚本静默运行一次。若 Wi-Fi 尚未连接，会再等待约 45 秒。可在任务计划程序中手动运行 `LZU_AutoLogin` 测试。
+
+运行日志写入 `login_lzu.log`，达到 256 KiB 后下次启动时轮换，保留一份备份。运行 `uninstall.bat` 可移除任务，本地配置需自行删除。
+
+## 更新日志
+
+### 2026-12-20
+
+- 修复 Python 路径和电池供电导致的自启失败，支持静默登录。
+- 优化联网检测和认证表单处理，增加日志自动轮换。
+- 账号密码改用独立的本地配置文件。

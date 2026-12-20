@@ -1,0 +1,9 @@
+config.json
+config.json.*
+login_lzu.log*
+*.zip
+__pycache__/
+*.py[cod]
+.venv/
+.env
+.env.*
