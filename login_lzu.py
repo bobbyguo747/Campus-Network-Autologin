@@ -1,6 +1,7 @@
 ﻿#!/usr/bin/env python3
 """兰州大学校园网自动认证，支持 Windows 登录后静默运行。"""
 
+import json
 import os
 import subprocess
 import sys
@@ -14,8 +15,6 @@ LOG_LIMIT = 256 * 1024
 
 
 def read_config():
-    import json
-
     try:
         with open(os.path.join(BASE, "config.json"), encoding="utf-8-sig") as f:
             cfg = json.load(f)
@@ -81,26 +80,73 @@ def get_ssid():
     return ""
 
 
+def portal_data(raw):
+    # The school returns JSON or JSONP. Only decode data, never run the callback.
+    try:
+        data = json.loads(raw[raw.index(b"{"):raw.rindex(b"}") + 1])
+        return data if isinstance(data, dict) else {}
+    except ValueError:
+        return {}
+
+
+def portal_online():
+    """True/False for a known session state, None if the portal is unavailable."""
+    from http.client import HTTPConnection, HTTPException
+    from urllib.parse import urlsplit
+
+    conn = HTTPConnection(urlsplit(AUTH_URL).netloc, timeout=0.9)
+    try:
+        path = "/cgi-bin/rad_user_info?callback=checkStatus&_=%d" % (time.time_ns() // 1000000)
+        conn.request("GET", path, headers={"Cache-Control": "no-cache"})
+        response = conn.getresponse()
+        if response.status == 200:
+            data = portal_data(response.read(32768))
+            if data.get("error") == "ok" and data.get("user_name"):
+                return True
+            if data.get("error") == "not_online_error" or data.get("res") == "not_online_error":
+                return False
+    except (OSError, HTTPException):
+        pass
+    finally:
+        conn.close()
+    return None
+
+
 def need_login():
     # A captive portal may return a login form with HTTP 200. Do not follow
     # redirects, use the system proxy, or treat arbitrary HTML as success.
     from http.client import HTTPConnection, HTTPException
+    from threading import Event, Thread
 
-    for host, path, status, body in (
-        ("connectivitycheck.platform.hicloud.com", "/generate_204", 204, b""),
-        ("www.msftconnecttest.com", "/connecttest.txt", 200, b"Microsoft Connect Test"),
-    ):
-        conn = HTTPConnection(host, timeout=3)
+    online = Event()
+
+    def probe(host, path, status, body):
+        conn = HTTPConnection(host, timeout=1.25)
         try:
             conn.request("GET", path, headers={"Cache-Control": "no-cache"})
             response = conn.getresponse()
             if response.status == status and response.read(64).strip() == body:
-                return False
+                online.set()
         except (OSError, HTTPException):
-            continue
+            pass
         finally:
             conn.close()
-    return True
+
+    # Bound DNS waits too. A successful probe can finish the check immediately.
+    for target in (
+        ("connectivitycheck.platform.hicloud.com", "/generate_204", 204, b""),
+        ("www.msftconnecttest.com", "/connecttest.txt", 200, b"Microsoft Connect Test"),
+    ):
+        Thread(target=probe, args=target, daemon=True).start()
+    return not online.wait(1.5)
+
+
+def has_session():
+    state = portal_online()
+    if state is None:
+        log("campus status unavailable, checking Internet")
+        return not need_login()
+    return state
 
 
 def do_login(force=False):
@@ -111,45 +157,82 @@ def do_login(force=False):
 
     from playwright.sync_api import sync_playwright, Error as BrowserError
 
+    from urllib.parse import urlsplit, parse_qs
+
     log("launching headless Chromium...")
     with sync_playwright() as p:
         browser = p.chromium.launch(headless=True, args=["--no-proxy-server"])
         try:
             page = browser.new_page()
             page.set_default_timeout(10000)
-            for attempt in range(2):
+            # An SSID can be present before DHCP and the route are ready.
+            # Only navigation is retried, never credential submission.
+            until = time.monotonic() + 18
+            for delay in (0, 0.6, 1.2, 2, 4, 6):
+                if delay:
+                    time.sleep(min(delay, max(0, until - time.monotonic())))
+                    if not force and get_ssid() not in ("LZU", "iLZU"):
+                        log("Wi-Fi changed while waiting for portal")
+                        return False
                 try:
+                    remaining_ms = int(1000 * (until - time.monotonic()))
+                    if remaining_ms <= 0:
+                        log("campus portal timed out, no submission")
+                        return has_session()
                     log("opening campus portal...")
-                    response = page.goto(AUTH_URL)
+                    response = page.goto(AUTH_URL, timeout=min(10000, remaining_ms))
                     if response and response.ok:
                         break
                 except BrowserError:
                     pass
-                if attempt:
-                    log("campus portal unavailable")
-                    return False
-                time.sleep(3)
+            else:
+                log("campus portal unavailable, no submission")
+                return has_session()
 
-            # Wait for the form instead of guessing its load time. The portal
-            # may display an online account page if Wi-Fi recovered meanwhile.
+            # The portal opens on SSO. Its account tab uses a plain "data"
+            # attribute, not a data-* attribute. Older themes may differ.
+            if page.url.split("/", 3)[:3] != AUTH_URL.split("/", 3)[:3]:
+                log("unexpected portal origin, no credentials submitted")
+                return False
             try:
-                if page.url.split("/", 3)[:3] != AUTH_URL.split("/", 3)[:3]:
-                    log("unexpected portal origin, no credentials submitted")
-                    return False
-                page.evaluate("""() => {
-                    const tab = document.querySelector('.tab-item[data-data="account"]');
-                    if (tab) tab.click();
-                }""")
-                page.locator("#login-account").wait_for(state="visible")
+                if not force and portal_online() is True:
+                    log("session became active during browser startup, no submission")
+                    return True
+                button = page.locator("#login-account")
+                if not button.is_visible():
+                    tab = page.locator('.tab-item[data="account"], .tab-item[data-data="account"]')
+                    if not tab.count():
+                        tab = page.get_by_text("账号认证", exact=True)
+                    if tab.count():
+                        tab.first.evaluate("el => el.click()")
+                        log("selected account login tab")
+                    else:
+                        log("account tab not found, waiting for form")
+                button.wait_for(state="visible")
+                page.locator("#username").wait_for(state="visible")
                 page.locator("#password").wait_for(state="visible")
             except BrowserError:
-                log("login form unavailable, checking connection")
-                return not need_login()
+                log("login form unavailable, no credentials submitted")
+                return has_session()
 
             if not force and get_ssid() not in ("LZU", "iLZU"):
                 log("Wi-Fi changed, no credentials submitted")
                 return False
 
+            # Recheck just before the click in case of a concurrent manual login.
+            if not force and portal_online() is True:
+                log("session already active before click, no submission")
+                return True
+
+            replies = []
+
+            def capture_reply(response):
+                url = urlsplit(response.url)
+                if (url.netloc == urlsplit(AUTH_URL).netloc and url.path == "/cgi-bin/srun_portal"
+                        and parse_qs(url.query).get("action") == ["login"]):
+                    replies.append(response)
+
+            page.on("response", capture_reply)
             # Pass values separately from JS source. Check the origin again
             # immediately before filling. Some portal versions use id="domain realSelect".
             submitted = page.evaluate("""({url, user, password, domain}) => {
@@ -178,14 +261,26 @@ def do_login(force=False):
             if not submitted:
                 log("portal form or domain mismatch, no login submitted")
                 return False
-            log("login submitted, checking connection")
-            # One submission only. Stop at the first verified connection.
-            for delay in (1, 2, 4, 5):
-                time.sleep(delay)
-                if not need_login():
-                    log("verify: online")
+            log("login button clicked, waiting for portal confirmation")
+            # Check the browser's own login response separately from session state.
+            # Never record response bodies, query strings or personal details.
+            acknowledged = False
+            for ms in (250, 500, 1000, 2000, 3500, 5000):
+                page.wait_for_timeout(ms)
+                while replies:
+                    reply = replies.pop()
+                    try:
+                        if reply.ok and portal_data(reply.body()).get("error") == "ok":
+                            acknowledged = True
+                    except BrowserError:
+                        pass
+                if has_session():
+                    if acknowledged:
+                        log("automatic login confirmed by portal response")
+                    else:
+                        log("online after click, login source unconfirmed")
                     return True
-            log("still offline after login attempt")
+            log("no active session after login attempt")
             return False
         finally:
             browser.close()
@@ -207,17 +302,18 @@ def main():
         ssid = get_ssid()
         if silent and not ssid:
             log("Waiting up to 45s for Wi-Fi...")
-            for _ in range(9):
-                time.sleep(5)
+            deadline = time.monotonic() + 45
+            delay = 0.4
+            while not ssid and time.monotonic() < deadline:
+                time.sleep(min(delay, max(0, deadline - time.monotonic())))
                 ssid = get_ssid()
-                if ssid:
-                    break
+                delay = min(2, delay * 1.5)
         if ssid not in ("LZU", "iLZU"):
             log("Not campus Wi-Fi, skip" if ssid else "No SSID detected, skip")
             return 0
         log("SSID: '%s'", ssid)
-        if not need_login():
-            log("already online, skip")
+        if has_session():
+            log("already online, no submission")
             return 0
 
     if silent:
@@ -226,6 +322,7 @@ def main():
 
 
 if __name__ == "__main__":
+    started = time.monotonic()
     try:
         result = main()
     except Exception as exc:
@@ -235,5 +332,5 @@ if __name__ == "__main__":
         log("AutoLogin error: %s", type(exc).__name__)
         result = 1
     if "--silent" in sys.argv:
-        log("login_lzu.py exit %d", result)
+        log("login_lzu.py exit %d (%.2fs)", result, time.monotonic() - started)
     sys.exit(result)

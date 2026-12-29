@@ -54,18 +54,17 @@ function Install-LoginTask {
         $old.Triggers.Count -eq 1 -and $old.Triggers[0].Enabled -and
         $old.Triggers[0].CimClass.CimClassName -eq 'MSFT_TaskLogonTrigger' -and
         $old.Triggers[0].UserId -in $null, '', $user, $env:USERNAME -and
-        $old.Triggers[0].Delay -eq 'PT15S' -and $old.Settings.StartWhenAvailable -and
+        $old.Triggers[0].Delay -in $null, '', 'PT0S' -and $old.Settings.StartWhenAvailable -and
         -not $old.Settings.DisallowStartIfOnBatteries -and -not $old.Settings.StopIfGoingOnBatteries) {
         Write-Host '环境检查通过，现有登录任务已启用，无需重复安装。'
         return
     }
     $trigger = New-ScheduledTaskTrigger -AtLogOn -User $user
-    $trigger.Delay = 'PT15S'
     $action = New-ScheduledTaskAction -Execute $pythonw -Argument $arguments
     $settings = New-ScheduledTaskSettingsSet -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries -StartWhenAvailable -MultipleInstances IgnoreNew -ExecutionTimeLimit (New-TimeSpan -Minutes 5)
     $principal = New-ScheduledTaskPrincipal -UserId $user -LogonType Interactive -RunLevel Limited
     Register-ScheduledTask -TaskName 'LZU_AutoLogin' -Action $action -Trigger $trigger -Settings $settings -Principal $principal -Force | Out-Null
-    Write-Host '已安装。当前用户登录 Windows 15 秒后运行一次，使用电池时也可启动。'
+    Write-Host '已安装。当前用户登录 Windows 后立即运行一次，使用电池时也可启动。'
 }
 
 if (-not (Test-Path -LiteralPath $PythonScript -PathType Leaf)) { throw 'Missing login_lzu.py' }
